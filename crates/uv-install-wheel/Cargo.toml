@@ -37,6 +37,7 @@ csv = { workspace = true }
 data-encoding = { workspace = true }
 fs-err = { workspace = true }
 itertools = { workspace = true }
+memchr = { workspace = true }
 owo-colors = { workspace = true }
 pathdiff = { workspace = true }
 regex = { workspace = true, features = ["perf", "unicode"] }

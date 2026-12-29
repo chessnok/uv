@@ -2,6 +2,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 
 use data_encoding::BASE64URL_NOPAD;
+use memchr::{memchr, memchr2_iter};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -62,8 +63,62 @@ pub(crate) fn record_entries(
         .into_deserialize()
 }
 
-pub fn read_record(record: impl Read) -> Result<Vec<RecordEntry>, Error> {
-    read_record_into_iter(record).collect()
+// Limit the extra memory per concurrent install. Larger files use the streaming CSV reader.
+const MAX_BUFFERED_RECORD_SIZE: u64 = 1024 * 1024;
+
+/// Read a wheel's complete `RECORD`, normalizing archive paths.
+pub fn read_record(mut record: impl Read) -> Result<Vec<RecordEntry>, Error> {
+    let mut buffer = Vec::new();
+    let mut prefix = record.by_ref().take(MAX_BUFFERED_RECORD_SIZE);
+    prefix.read_to_end(&mut buffer).map_err(csv::Error::from)?;
+    if prefix.limit() > 0
+        && let Ok(text) = str::from_utf8(&buffer)
+        && let Some(entries) = read_unquoted_record(text)
+    {
+        return Ok(entries);
+    }
+
+    // Replay the prefix from byte zero so CSV quoting, field counts and error positions
+    // are determined over the entire input, even when the buffer ends inside a field.
+    read_record_into_iter(buffer.as_slice().chain(record)).collect()
+}
+
+/// Scan for ASCII separators in bulk when every row is an unquoted three-field record.
+/// Leave BOM handling, quoted fields and malformed rows to `csv`.
+fn read_unquoted_record(text: &str) -> Option<Vec<RecordEntry>> {
+    if text.starts_with('\u{feff}') || memchr(b'"', text.as_bytes()).is_some() {
+        return None;
+    }
+
+    let mut entries = Vec::new();
+    let mut start = 0;
+    // CSV accepts CR, LF and CRLF and skips empty records. Skip the empty span
+    // between CR and LF, and include a final row without a line ending.
+    for end in memchr2_iter(b'\r', b'\n', text.as_bytes()).chain([text.len()]) {
+        let line = &text[start..end];
+        start = end + 1;
+        if line.is_empty() {
+            continue;
+        }
+        let (path, rest) = split_record_field(line)?;
+        let (hash, size) = split_record_field(rest)?;
+        let size = if size.is_empty() {
+            None
+        } else {
+            Some(size.parse::<u64>().ok()?)
+        };
+        entries.push(RecordEntry {
+            path: path.trim_start_matches('/').to_owned(),
+            hash: (!hash.is_empty()).then(|| hash.to_owned()),
+            size,
+        });
+    }
+    Some(entries)
+}
+
+fn split_record_field(fields: &str) -> Option<(&str, &str)> {
+    let index = memchr(b',', fields.as_bytes())?;
+    Some((&fields[..index], &fields[index + 1..]))
 }
 
 pub(crate) fn write_record(
@@ -102,13 +157,42 @@ mod tests {
 
     use indoc::indoc;
 
-    use super::read_record;
+    use super::{MAX_BUFFERED_RECORD_SIZE, read_record};
     use crate::Error;
 
     #[test]
     fn record_io_error_is_unexpected() {
         let error = csv::Error::from(io::Error::from(ErrorKind::PermissionDenied));
         assert!(!Error::RecordCsv(error).is_user_failure());
+    }
+
+    #[test]
+    fn record_with_mixed_line_endings() -> Result<(), Error> {
+        let record = "café.py,sha256=abc,0\r\nempty.py,,42\rdemo.dist-info/RECORD,,";
+        let entries = read_record(record.as_bytes())?;
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].path, "café.py");
+        assert_eq!(entries[0].hash.as_deref(), Some("sha256=abc"));
+        assert_eq!(entries[0].size, Some(0));
+        assert_eq!(entries[1].hash, None);
+        assert_eq!(entries[1].size, Some(42));
+        assert_eq!(entries[2].hash, None);
+        assert_eq!(entries[2].size, None);
+        Ok(())
+    }
+
+    /// The buffer boundary falls inside the second path, between the two bytes of é.
+    #[test]
+    fn record_larger_than_buffer() -> anyhow::Result<()> {
+        let prefix = "first.py,,1\n";
+        let padding = "a".repeat(usize::try_from(MAX_BUFFERED_RECORD_SIZE)? - prefix.len() - 1);
+        let record = format!("{prefix}{padding}é.py,,2\n");
+        let entries = read_record(record.as_bytes())?;
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].path, "first.py");
+        assert_eq!(entries[1].path, format!("{padding}é.py"));
+        assert_eq!(entries[1].size, Some(2));
+        Ok(())
     }
 
     #[test]
