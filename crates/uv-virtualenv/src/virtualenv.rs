@@ -9,8 +9,6 @@ use std::path::Path;
 use console::Term;
 use itertools::Itertools;
 use owo_colors::OwoColorize;
-use regex::{Captures, regex};
-
 use tracing::{debug, trace};
 
 use crate::{Error, Prompt};
@@ -25,33 +23,37 @@ use uv_python_managed::{
 use uv_shell::escape_posix_for_single_quotes;
 use uv_version::version;
 
-/// Activation scripts for the environment, with dependent paths templated out.
-const ACTIVATE_TEMPLATES: &[(&str, &str)] = &[
-    ("activate", include_str!("activator/activate")),
-    ("activate.csh", include_str!("activator/activate.csh")),
-    ("activate.fish", include_str!("activator/activate.fish")),
-    ("activate.nu", include_str!("activator/activate.nu")),
-    ("activate.xsh", include_str!("activator/activate.xsh")),
-    ("activate.ps1", include_str!("activator/activate.ps1")),
-    ("activate.bat", include_str!("activator/activate.bat")),
-    ("deactivate.bat", include_str!("activator/deactivate.bat")),
-    ("pydoc.bat", include_str!("activator/pydoc.bat")),
-    (
-        "activate_this.py",
-        include_str!("activator/activate_this.py"),
-    ),
-];
+/// A shell script and the byte ranges of the placeholders in its source.
+struct ActivationTemplate {
+    source: &'static str,
+    placeholders: &'static [(usize, usize)],
+}
+
+const ACTIVATE_TEMPLATES: &[(&str, ActivationTemplate)] =
+    include!(concat!(env!("OUT_DIR"), "/activators.rs"));
 const VIRTUALENV_PATCH: &str = include_str!("_virtualenv.py");
 
-/// Replace `{{ NAME }}` placeholders.
-fn render_template<'a>(template: &'a str, replacements: &[(&str, &str)]) -> Cow<'a, str> {
-    regex!(r"\{\{ ([A-Z0-9_]+) \}\}").replace_all(template, |captures: &Captures<'_>| {
-        let (placeholder, [key]) = captures.extract();
-        match replacements.iter().find(|(name, _)| *name == key) {
-            Some((_, value)) => Cow::Borrowed(*value),
-            None => Cow::Owned(placeholder.to_owned()),
-        }
-    })
+/// Expand placeholders only in the template. Values can themselves contain placeholder text.
+fn render_template<'a>(
+    template: &'a ActivationTemplate,
+    replacements: &[(&str, &str)],
+) -> Cow<'a, str> {
+    let source = template.source;
+    if template.placeholders.is_empty() {
+        return Cow::Borrowed(source);
+    }
+
+    let mut rendered = String::with_capacity(source.len());
+    let mut cursor = 0;
+    for &(start, end) in template.placeholders {
+        rendered.push_str(&source[cursor..start]);
+        let key = &source[start + "{{ ".len()..end - " }}".len()];
+        let value = replacements.iter().find(|(name, _)| *name == key);
+        rendered.push_str(value.map_or(&source[start..end], |(_, value)| *value));
+        cursor = end;
+    }
+    rendered.push_str(&source[cursor..]);
+    Cow::Owned(rendered)
 }
 
 /// Python 3.10 and later already ignore the distutils install config keys this hook guards
