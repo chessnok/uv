@@ -6792,6 +6792,7 @@ dependencies = [
  "fs-err",
  "indoc",
  "itertools 0.14.0",
+ "memchr",
  "owo-colors",
  "pathdiff",
  "regex",
